@@ -1,0 +1,297 @@
+namespace quant.tests
+
+fn expect_error(result_ok: bool) -> bool {
+    !result_ok
+}
+
+priv fn ref_code(data: [u8], base: u64, index: u64, bits: u64) -> u64 {
+    let bit = index * bits
+    let at = base + bit / 8
+    let shift = bit % 8
+    let width = (shift + bits + 7) / 8
+    let acc = 0u64
+    for b in 0..width {
+        acc = acc | (data[at + b].to_u64() << (b * 8))
+    }
+    (acc >> shift) & ((1u64 << bits) - 1)
+}
+
+priv fn ref_weight(ps: quant.Params, p: quant.Packed, row: u64, col: u64) -> f32 {
+    let gpr = (ps.cols - 1) / ps.group_size + 1
+    let g = col / ps.group_size
+    let j = col % ps.group_size
+    let gid = row * gpr + g
+    let stride = (ps.group_size * ps.bits + 7) / 8
+    let code = ref_code(p.data, gid * stride, j, ps.bits)
+    if ps.scheme == quant.Scheme.Symmetric {
+        let center = (1u64 << (ps.bits - 1)).to_i64()
+        (code.to_i64() - center).to_f32() * p.scales[gid]
+    } else {
+        code.to_f32() * p.scales[gid] + p.biases[gid]
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn test_matrix(rows: u64, cols: u64, salt: u64) -> Vec<f32> {
+    let values: Vec<f32> = Vec.with_capacity(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            let k = (r * 13 + c * 7 + salt) % 41
+            let jitter = ((r * 5 + c * 3 + salt) % 7).to_f32() * 0.03125f32
+            let v = (k.to_i64() - 20).to_f32() * 0.25f32 + jitter
+            values.push(v)
+        }
+    }
+    values
+}
+
+priv fn check_accuracy(bits: u64, scheme: quant.Scheme) fails { quant.Error } {
+    let rows = 5u64
+    let cols = 37u64
+    let group = 16u64
+    let ps = quant.Params.new(rows, cols, group, bits, scheme)?
+    let values = test_matrix(rows, cols, bits + 3)
+    let p = quant.encode(ps, values)?
+    let gpr = ps.groups_per_row()
+    assert gpr == 3
+    assert p.scales.len() == rows * gpr
+    assert p.biases.len() == rows * gpr
+    assert p.data.len() == rows * gpr * ps.group_bytes()
+
+    // Tail groups hold fewer valid codes; the fixed stride stays byte-aligned.
+    let tail = cols - 2 * group
+    assert tail == 5
+    let stride = ps.group_bytes()
+    let last_gid = rows * gpr - 1
+    let padding_bit_start = tail * bits
+    // Every unused padding bit in the final group must remain zero.
+    for bit in padding_bit_start..(stride * 8) {
+        let byte = p.data[last_gid * stride + bit / 8]
+        assert ((byte.to_u64() >> (bit % 8)) & 1) == 0
+    }
+
+    let dense = quant.dequantize(p)?
+    assert dense.len() == rows * cols
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c
+            let gid = r * gpr + c / group
+            let scale = p.scales[gid]
+            let got = dense[idx]
+            let refv = ref_weight(ps, p, r, c)
+            let delta = abs_f32(got - refv)
+            assert delta <= 0.000001f32 + abs_f32(refv) * 0.000001f32
+
+            let orig = values[idx]
+            let err = abs_f32(orig - got)
+            let bound = scale * 0.5001f32 + 0.000001f32
+            assert err <= bound
+            if scale == 0.0f32 {
+                assert err == 0.0f32
+            }
+        }
+    }
+
+    // Direct packed matvec and row dot compare with an independent decode.
+    let x = Vec.with_capacity(cols)
+    for c in 0..cols {
+        let v = (((c * 11 + 5) % 23).to_i64() - 11).to_f32() * 0.125f32
+        x.push(v)
+    }
+    let y = quant.matvec(p, x)?
+    assert y.len() == rows
+    for r in 0..rows {
+        let sum = 0.0f64
+        for c in 0..cols {
+            let w = ref_weight(ps, p, r, c)
+            sum = sum + w.to_f64() * x[c].to_f64()
+        }
+        let want = sum.to_f32()
+        let got = y[r]
+        assert abs_f32(got - want) <= 0.00002f32 + abs_f32(want) * 0.00002f32
+        let dot = quant.row_dot(p, r, x)?
+        assert abs_f32(dot - got) <= 0.000001f32 + abs_f32(got) * 0.000001f32
+    }
+}
+
+test "4-bit symmetric binary layout, scales and exact dequantization" {
+    let ps = quant.Params.new(1, 5, 4, 4, .Symmetric)?
+    assert ps.elements() == 5
+    assert ps.groups_per_row() == 2
+    assert ps.groups() == 2
+    assert ps.group_bytes() == 2
+    assert ps.data_bytes() == 4
+    let values: [f32; 5] = [-7.0, -5.0, 0.0, 5.0, 7.0]
+    let p = quant.encode(ps, values)?
+    assert p.data.len() == 4
+    assert p.data[0] == 0x31
+    assert p.data[1] == 0xd8
+    assert p.data[2] == 0x0f
+    assert p.data[3] == 0x00
+    assert p.scales.len() == 2 && p.scales[0] == 1.0f32 && p.scales[1] == 1.0f32
+    assert p.biases.len() == 2 && p.biases[0] == 0.0f32 && p.biases[1] == 0.0f32
+    let dense = quant.dequantize(p)?
+    assert dense.len() == 5
+    for i in 0..5u64 {
+        assert dense[i] == values[i]
+    }
+}
+
+test "8-bit affine binary layout with row tail and zero-scale constant group" {
+    let ps = quant.Params.new(2, 3, 2, 8, .Affine)?
+    assert ps.groups_per_row() == 2
+    assert ps.groups() == 4
+    assert ps.group_bytes() == 2
+    assert ps.data_bytes() == 8
+    let values: [f32; 6] = [0.0, 255.0, 7.0, 100.0, 50.0, -3.5]
+    let p = quant.encode(ps, values)?
+    let want: [u8; 8] = [0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00]
+    for i in 0..8u64 {
+        assert p.data[i] == want[i]
+    }
+    assert p.scales[0] == 1.0f32
+    assert p.scales[1] == 0.0f32
+    assert p.scales[2] == 50.0f32 / 255.0f32
+    assert p.scales[3] == 0.0f32
+    assert p.biases[0] == 0.0f32
+    assert p.biases[1] == 7.0f32
+    assert p.biases[2] == 50.0f32
+    assert p.biases[3] == -3.5f32
+    let dense = quant.dequantize(p)?
+    let expected: [f32; 6] = [0.0, 255.0, 7.0, 100.0, 50.0, -3.5]
+    for i in 0..6u64 {
+        assert dense[i] == expected[i]
+    }
+}
+
+test "independent accuracy for 4-bit and 8-bit, symmetric and affine, with odd tails" {
+    check_accuracy(4, .Symmetric)?
+    check_accuracy(4, .Affine)?
+    check_accuracy(8, .Symmetric)?
+    check_accuracy(8, .Affine)?
+}
+
+test "additional packed widths 2,3,5,6,7 round-trip on exact affine grids" {
+    for bits in 2..8u64 {
+        if bits == 4 || bits == 8 {
+            continue
+        }
+        let qmax = (1u64 << bits) - 1
+        let ps = quant.Params.new(2, 5, 3, bits, .Affine)?
+        let values: [f32; 10] = [
+            0.0,
+            qmax.to_f32(),
+            1.0,
+            0.0,
+            qmax.to_f32(),
+            qmax.to_f32(),
+            0.0,
+            2.0,
+            0.0,
+            qmax.to_f32(),
+        ]
+        // Groups: row0 [0,qmax,1], [0,qmax]; row1 [qmax,0,2], [0,qmax].
+        // Make each group's min/max span an exact integer unit grid except the
+        // mixed third column, which still must satisfy the error bound.
+        let p = quant.encode(ps, values)?
+        assert p.data.len() == 2 * 2 * ps.group_bytes()
+        let dense = quant.dequantize(p)?
+        assert dense.len() == 10
+        let gpr = ps.groups_per_row()
+        for r in 0..2u64 {
+            for c in 0..5u64 {
+                let idx = r * 5 + c
+                let gid = r * gpr + c / 3
+                let scale = p.scales[gid]
+                let err = abs_f32(values[idx] - dense[idx])
+                assert err <= scale * 0.5001f32 + 0.000001f32
+                let refv = ref_weight(ps, p, r, c)
+                assert abs_f32(dense[idx] - refv) <= 0.000001f32
+            }
+        }
+    }
+}
+
+test "zero and constant groups use zero scale and are exact" {
+    let sym = quant.Params.new(1, 6, 4, 4, .Symmetric)?
+    let zeros: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let p = quant.encode(sym, zeros)?
+    for g in 0..p.scales.len() {
+        assert p.scales[g] == 0.0f32
+        assert p.biases[g] == 0.0f32
+    }
+    let dense = quant.dequantize(p)?
+    for v in dense {
+        assert v == 0.0f32
+    }
+
+    let aff = quant.Params.new(1, 5, 4, 4, .Affine)?
+    let consts: [f32; 5] = [2.5, 2.5, 2.5, 2.5, -1.25]
+    let q = quant.encode(aff, consts)?
+    assert q.scales[0] == 0.0f32 && q.biases[0] == 2.5f32
+    assert q.scales[1] == 0.0f32 && q.biases[1] == -1.25f32
+    let got = quant.dequantize(q)?
+    for i in 0..5u64 {
+        assert got[i] == consts[i]
+    }
+}
+
+test "finite, shape, overflow and layout validation errors" {
+    let p = quant.Params.new(2, 4, 3, 4, .Symmetric)?
+
+    // Encode rejects wrong lengths and every non-finite input.
+    let short: [f32; 7] = [0.0; 7]
+    assert expect_error(try { let _ = quant.encode(p, short)?; true } catch { quant.Error { .. } => false })
+    let nanv: [f32; 8] = [0.0, std.f32.NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert expect_error(try { let _ = quant.encode(p, nanv)?; true } catch { quant.Error { .. } => false })
+    let infv: [f32; 8] = [0.0, std.f32.INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert expect_error(try { let _ = quant.encode(p, infv)?; true } catch { quant.Error { .. } => false })
+    let ninfv: [f32; 8] = [0.0, 0.0, std.f32.NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert expect_error(try { let _ = quant.encode(p, ninfv)?; true } catch { quant.Error { .. } => false })
+
+    // Affine range overflows f32 for extreme finite endpoints.
+    let aff = quant.Params.new(1, 2, 2, 4, .Affine)?
+    let extremes: [f32; 2] = [std.f32.MAX, -std.f32.MAX]
+    assert expect_error(try { let _ = quant.encode(aff, extremes)?; true } catch { quant.Error { .. } => false })
+
+    // Parameter validation: zero dimensions, bad widths, checked overflow.
+    assert expect_error(try { let _ = quant.Params.new(0, 4, 4, 4, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(4, 0, 4, 4, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(4, 4, 0, 4, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(4, 4, 4, 0, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(4, 4, 4, 1, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(4, 4, 4, 9, .Symmetric)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(std.u64.MAX, 2, 1, 4, .Affine)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(std.u64.MAX, 1, 2, 8, .Affine)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.Params.new(1, 4, std.u64.MAX, 8, .Affine)?; true } catch { quant.Error { .. } => false })
+
+    // Direct packed ops reject shape, row, and vector finite errors.
+    let q = quant.Params.new(2, 3, 2, 4, .Affine)?
+    let values: [f32; 6] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    let packed = quant.encode(q, values)?
+    let wrong_x: [f32; 2] = [1.0, 2.0]
+    assert expect_error(try { let _ = quant.matvec(packed, wrong_x)?; true } catch { quant.Error { .. } => false })
+    let bad_x: [f32; 3] = [1.0, std.f32.NAN, 2.0]
+    assert expect_error(try { let _ = quant.matvec(packed, bad_x)?; true } catch { quant.Error { .. } => false })
+    let good_x: [f32; 3] = [1.0, 2.0, 3.0]
+    assert expect_error(try { let _ = quant.row_dot(packed, 2, good_x)?; true } catch { quant.Error { .. } => false })
+
+    // Corrupted layout or non-finite scale/bias is rejected on decode/dot.
+    let corrupt = quant.encode(q, values)?
+    corrupt.scales[0] = std.f32.NAN
+    assert expect_error(try { let _ = quant.dequantize(corrupt)?; true } catch { quant.Error { .. } => false })
+    assert expect_error(try { let _ = quant.matvec(corrupt, good_x)?; true } catch { quant.Error { .. } => false })
+
+    let bad_len = quant.encode(q, values)?
+    bad_len.data.pop() ?? 0u8
+    assert expect_error(try { let _ = quant.dequantize(bad_len)?; true } catch { quant.Error { .. } => false })
+
+    let sym = quant.Params.new(1, 2, 2, 4, .Symmetric)?
+    let symvals: [f32; 2] = [-1.0, 1.0]
+    let bad_bias = quant.encode(sym, symvals)?
+    bad_bias.biases[0] = 0.5f32
+    assert expect_error(try { let _ = quant.dequantize(bad_bias)?; true } catch { quant.Error { .. } => false })
+}

@@ -1,0 +1,425 @@
+//! Pure-CPU grouped low-bit quantization for Blood 0.0.19.
+//!
+//! This is a small standalone codec with its own explicit bit layout. It is
+//! intended to be reusable by model loaders and CPU fallbacks; it is not a
+//! GGUF/EXL3 decoder and makes no file-format compatibility claim. Matrices
+//! are row-major `[rows, cols]`, split into groups along each row, with a
+//! fixed byte stride per group so arbitrary dimensions and odd tails are safe.
+
+namespace quant
+
+/// Codec error with an owned, human-readable message.
+pub struct Error {
+    pub message: str,
+}
+
+/// Quantization mapping for each group.
+@derive(Copy, Eq, Show)
+pub enum Scheme {
+    /// Signed, zero-centered codes with one scale and a zero bias.
+    Symmetric,
+    /// Unsigned codes `[0, 2^bits - 1]` with scale and minimum offset.
+    Affine,
+}
+
+/// Validated matrix and grouping parameters.
+///
+/// Construct with `Params.new`; fields are public so packed records can be
+/// inspected, and every operation revalidates them before indexing.
+@derive(Copy, Eq, Show)
+pub struct Params {
+    pub rows: u64,
+    pub cols: u64,
+    pub group_size: u64,
+    pub bits: u64,
+    pub scheme: Scheme,
+}
+
+/// Encoded matrix: per-group `scales`/`biases` and packed unsigned codes.
+///
+/// `data` is a sequence of fixed-stride groups in row-major group order.
+/// Within a group, codes are an LSB-first little-endian bitstream. See the
+/// package README for the complete layout and formulas.
+pub struct Packed {
+    pub params: Params,
+    pub scales: Vec<f32>,
+    pub biases: Vec<f32>,
+    pub data: Vec<u8>,
+}
+
+fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        .Some(0)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+fn validate_params(p: Params) -> Params fails { Error } {
+    if p.rows == 0 || p.cols == 0 {
+        fail Error { message: "quant dimensions must be positive" }
+    }
+    if p.group_size == 0 {
+        fail Error { message: "quant group_size must be positive" }
+    }
+    if p.bits < 2 || p.bits > 8 {
+        fail Error { message: "quant bits must be between 2 and 8 (4 and 8 are the primary modes)" }
+    }
+    let elements = match checked_mul(p.rows, p.cols) {
+        .Some(v) => v,
+        .None => fail Error { message: "quant element count overflows u64" },
+    }
+    let gpr = (p.cols - 1) / p.group_size + 1
+    let groups = match checked_mul(p.rows, gpr) {
+        .Some(v) => v,
+        .None => fail Error { message: "quant group count overflows u64" },
+    }
+    let group_bits = match checked_mul(p.group_size, p.bits) {
+        .Some(v) => v,
+        .None => fail Error { message: "quant group bit count overflows u64" },
+    }
+    let padded = match checked_add(group_bits, 7) {
+        .Some(v) => v,
+        .None => fail Error { message: "quant group byte count overflows u64" },
+    }
+    let stride = padded / 8
+    let total = match checked_mul(groups, stride) {
+        .Some(v) => v,
+        .None => fail Error { message: "quant packed byte count overflows u64" },
+    }
+    // Keep all derived counts live so later infallible helpers are known safe.
+    let _keep = elements;
+    let _keep2 = total;
+    p
+}
+
+/// Validate parameters and create a reusable descriptor.
+pub fn Params.new(rows: u64, cols: u64, group_size: u64, bits: u64, scheme: Scheme) -> Params fails { Error } {
+    validate_params(Params { rows, cols, group_size, bits, scheme })?
+}
+
+/// Number of matrix elements (`rows * cols`). Safe for validated parameters.
+pub fn Params.elements(p: Params) -> u64 {
+    p.rows * p.cols
+}
+
+/// Number of groups in each row, including a shorter final group when
+/// `cols` is not a multiple of `group_size`.
+pub fn Params.groups_per_row(p: Params) -> u64 {
+    (p.cols - 1) / p.group_size + 1
+}
+
+/// Total number of groups (`rows * groups_per_row`).
+pub fn Params.groups(p: Params) -> u64 {
+    p.rows * p.groups_per_row()
+}
+
+/// Fixed byte stride reserved for every group, including odd tails.
+pub fn Params.group_bytes(p: Params) -> u64 {
+    (p.group_size * p.bits + 7) / 8
+}
+
+/// Total packed payload length in bytes.
+pub fn Params.data_bytes(p: Params) -> u64 {
+    p.groups() * p.group_bytes()
+}
+
+fn check_packed(p: Packed) -> () fails { Error } {
+    let ps = validate_params(p.params)?
+    let groups = ps.groups()
+    if p.scales.len() != groups {
+        fail Error { message: "quant scales length does not match group count" }
+    }
+    if p.biases.len() != groups {
+        fail Error { message: "quant biases length does not match group count" }
+    }
+    if p.data.len() != ps.data_bytes() {
+        fail Error { message: "quant packed data length does not match layout" }
+    }
+    for g in 0..groups {
+        if !std.f32.is_finite(p.scales[g]) {
+            fail Error { message: "quant scale is not finite" }
+        }
+        if !std.f32.is_finite(p.biases[g]) {
+            fail Error { message: "quant bias is not finite" }
+        }
+        if ps.scheme == .Symmetric && p.biases[g] != 0.0f32 {
+            fail Error { message: "quant symmetric bias must be zero" }
+        }
+    }
+    ()
+}
+
+fn write_code(mut data: Vec<u8>, base: u64, index: u64, bits: u64, code: u64) {
+    let bit = index * bits
+    let at = base + bit / 8
+    let shift = bit % 8
+    let mask = (1u64 << bits) - 1
+    let combined = (code & mask) << shift
+    let width = (shift + bits + 7) / 8
+    for b in 0..width {
+        let payload = ((combined >> (b * 8)) & 0xff).to_u8()
+        data[at + b] = data[at + b] | payload
+    }
+}
+
+fn read_code(data: [u8], base: u64, index: u64, bits: u64) -> u64 {
+    let bit = index * bits
+    let at = base + bit / 8
+    let shift = bit % 8
+    let width = (shift + bits + 7) / 8
+    let acc = 0u64
+    for b in 0..width {
+        acc = acc | (data[at + b].to_u64() << (b * 8))
+    }
+    (acc >> shift) & ((1u64 << bits) - 1)
+}
+
+fn decode_value(ps: Params, scale: f32, bias: f32, code: u64) -> f32 {
+    if ps.scheme == .Symmetric {
+        let center = (1u64 << (ps.bits - 1)).to_i64()
+        let signed = code.to_i64() - center
+        signed.to_f32() * scale
+    } else {
+        code.to_f32() * scale + bias
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` matrix of finite `f32` values.
+///
+/// All input values must be finite; derived scales and biases must also be
+/// finite (for example, an affine group containing both extremes of `f32`
+/// overflows and is rejected). Zero and constant groups are handled with a
+/// zero scale.
+pub fn encode(params: Params, values: [f32]) -> Packed fails { Error } {
+    let ps = validate_params(params)?
+    let elements = ps.elements()
+    if values.len() != elements {
+        fail Error { message: "quant encode input length does not match rows * cols" }
+    }
+    for i in 0..elements {
+        if !std.f32.is_finite(values[i]) {
+            fail Error { message: "quant encode input contains a non-finite value" }
+        }
+    }
+
+    let groups = ps.groups()
+    let gpr = ps.groups_per_row()
+    let stride = ps.group_bytes()
+    let scales: Vec<f32> = Vec.with_capacity(groups)
+    let biases: Vec<f32> = Vec.with_capacity(groups)
+    let data: Vec<u8> = Vec.with_capacity(ps.data_bytes())
+    for _ in 0..ps.data_bytes() {
+        data.push(0u8)
+    }
+
+    let qmax = (1u64 << ps.bits) - 1
+    let qmax_f = qmax.to_f32()
+
+    for row in 0..ps.rows {
+        for g in 0..gpr {
+            let start = g * ps.group_size
+            let count = if start + ps.group_size <= ps.cols {
+                ps.group_size
+            } else {
+                ps.cols - start
+            }
+            let base = row * ps.cols + start
+            let gid = row * gpr + g
+            let group_base = gid * stride
+
+            if ps.scheme == .Symmetric {
+                let max_abs = 0.0f32
+                for j in 0..count {
+                    let a = abs_f32(values[base + j])
+                    if a > max_abs {
+                        max_abs = a
+                    }
+                }
+                let sym = (1u64 << (ps.bits - 1)) - 1
+                let sym_f = sym.to_f32()
+                let center = 1u64 << (ps.bits - 1)
+                let scale = max_abs / sym_f
+                if !std.f32.is_finite(scale) {
+                    fail Error { message: "quant symmetric scale is not finite" }
+                }
+                scales.push(scale)
+                biases.push(0.0f32)
+                for j in 0..count {
+                    let v = values[base + j]
+                    let code = if scale == 0.0f32 {
+                        center
+                    } else {
+                        let q = std.f32.round(v / scale)
+                        if q <= -sym_f {
+                            center - sym
+                        } else if q >= sym_f {
+                            qmax
+                        } else {
+                            (q.to_i64() + center.to_i64()).to_u64()
+                        }
+                    }
+                    write_code(mut data, group_base, j, ps.bits, code)
+                }
+            } else {
+                let minv = values[base]
+                let maxv = values[base]
+                for j in 1..count {
+                    let v = values[base + j]
+                    if v < minv {
+                        minv = v
+                    }
+                    if v > maxv {
+                        maxv = v
+                    }
+                }
+                let range = maxv - minv
+                if !std.f32.is_finite(range) {
+                    fail Error { message: "quant affine range is not finite" }
+                }
+                let scale = range / qmax_f
+                if !std.f32.is_finite(scale) || !std.f32.is_finite(minv) {
+                    fail Error { message: "quant affine scale or bias is not finite" }
+                }
+                scales.push(scale)
+                biases.push(minv)
+                for j in 0..count {
+                    let v = values[base + j]
+                    let code = if scale == 0.0f32 {
+                        0u64
+                    } else {
+                        let q = std.f32.round((v - minv) / scale)
+                        if q <= 0.0f32 {
+                            0u64
+                        } else if q >= qmax_f {
+                            qmax
+                        } else {
+                            q.to_u64()
+                        }
+                    }
+                    write_code(mut data, group_base, j, ps.bits, code)
+                }
+            }
+        }
+    }
+
+    Packed { params: ps, scales, biases, data }
+}
+
+/// Reconstruct the full row-major matrix from packed groups.
+///
+/// Validates the packed layout and rejects layouts whose scales or biases are
+/// non-finite or whose decoded values overflow to non-finite.
+pub fn dequantize(p: Packed) -> Vec<f32> fails { Error } {
+    check_packed(p)?
+    let ps = p.params
+    let gpr = ps.groups_per_row()
+    let stride = ps.group_bytes()
+    let out = Vec.with_capacity(ps.elements())
+    for row in 0..ps.rows {
+        for g in 0..gpr {
+            let start = g * ps.group_size
+            let count = if start + ps.group_size <= ps.cols {
+                ps.group_size
+            } else {
+                ps.cols - start
+            }
+            let gid = row * gpr + g
+            let group_base = gid * stride
+            for j in 0..count {
+                let code = read_code(p.data, group_base, j, ps.bits)
+                let value = decode_value(ps, p.scales[gid], p.biases[gid], code)
+                if !std.f32.is_finite(value) {
+                    fail Error { message: "quant dequantized value is not finite" }
+                }
+                out.push(value)
+            }
+        }
+    }
+    out
+}
+
+fn row_sum(p: Packed, ps: Params, row: u64, x: [f32]) -> f32 fails { Error } {
+    let gpr = ps.groups_per_row()
+    let stride = ps.group_bytes()
+    let sum = 0.0f64
+    for g in 0..gpr {
+        let start = g * ps.group_size
+        let count = if start + ps.group_size <= ps.cols {
+            ps.group_size
+        } else {
+            ps.cols - start
+        }
+        let gid = row * gpr + g
+        let group_base = gid * stride
+        let scale = p.scales[gid]
+        let bias = p.biases[gid]
+        for j in 0..count {
+            let code = read_code(p.data, group_base, j, ps.bits)
+            let w = decode_value(ps, scale, bias, code)
+            sum = sum + w.to_f64() * x[start + j].to_f64()
+        }
+    }
+    if !std.f64.is_finite(sum) {
+        fail Error { message: "quant dot product is not finite" }
+    }
+    let result = sum.to_f32()
+    if !std.f32.is_finite(result) {
+        fail Error { message: "quant dot product overflows f32" }
+    }
+    result
+}
+
+fn check_vector(ps: Params, x: [f32]) -> () fails { Error } {
+    if x.len() != ps.cols {
+        fail Error { message: "quant matvec input length does not match cols" }
+    }
+    for i in 0..ps.cols {
+        if !std.f32.is_finite(x[i]) {
+            fail Error { message: "quant matvec input contains a non-finite value" }
+        }
+    }
+    ()
+}
+
+/// Direct dot product of one packed matrix row with a finite `x [cols]`:
+/// decodes codes on the fly without materializing the row.
+pub fn row_dot(p: Packed, row: u64, x: [f32]) -> f32 fails { Error } {
+    check_packed(p)?
+    let ps = p.params
+    if row >= ps.rows {
+        fail Error { message: "quant matvec row is out of range" }
+    }
+    check_vector(ps, x)?
+    row_sum(p, ps, row, x)?
+}
+
+/// Direct packed matrix-vector product `y = W * x` with `x [cols]` and
+/// `y [rows]`. Weights are decoded from packed codes in place with f64
+/// accumulation; no dense matrix is allocated. Inputs and outputs must be
+/// finite. For one dot product use `row_dot`.
+pub fn matvec(p: Packed, x: [f32]) -> Vec<f32> fails { Error } {
+    check_packed(p)?
+    let ps = p.params
+    check_vector(ps, x)?
+    let out = Vec.with_capacity(ps.rows)
+    for row in 0..ps.rows {
+        let value = row_sum(p, ps, row, x)?
+        out.push(value)
+    }
+    out
+}

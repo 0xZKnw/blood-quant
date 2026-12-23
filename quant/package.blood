@@ -1,0 +1,10 @@
+Package {
+    name: "quant"
+    src: "."
+    caps: []
+    test_caps: []
+    batches: [
+        Batch { name: "quant", include: ["quant/*.blood"], exclude: ["quant/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["quant/*_tests.blood"] }
+    ]
+}
